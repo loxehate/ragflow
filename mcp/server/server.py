@@ -92,6 +92,30 @@ class RAGFlowConnector:
         res = await client.get(url=self.api_url + path, params=params, headers={"Authorization": f"Bearer {api_key}"})
         return res
 
+    @staticmethod
+    def _parse_json_response(res):
+        if not res or res.status_code != 200:
+            raise Exception([types.TextContent(type="text", text="Cannot process this operation.")])
+
+        payload = res.json()
+        if payload.get("code") != 0:
+            raise Exception([types.TextContent(type="text", text=payload.get("message", "Cannot process this operation."))])
+        return payload
+
+    @staticmethod
+    def _dedupe_preserve_order(values: list[str] | None) -> list[str]:
+        if not values:
+            return []
+
+        seen = set()
+        ordered_values = []
+        for value in values:
+            if not value or value in seen:
+                continue
+            seen.add(value)
+            ordered_values.append(value)
+        return ordered_values
+
     def _is_cache_valid(self, ts):
         return time.time() < ts
 
@@ -143,19 +167,162 @@ class RAGFlowConnector:
             params['id'] = id
         if name :
             params['name'] = name
-            
-        res = await self._get("/datasets", params, api_key=api_key)
-        if not res or res.status_code != 200:
-            raise Exception([types.TextContent(type="text", text="Cannot process this operation.")])
 
-        res = res.json()
-        if res.get("code") == 0:
-            result_list = []
-            for data in res["data"]:
-                d = {"description": data["description"], "id": data["id"]}
-                result_list.append(json.dumps(d, ensure_ascii=False))
-            return "\n".join(result_list)
-        return ""
+        datasets = await self.list_datasets_raw(api_key=api_key, **params)
+        result_list = []
+        for data in datasets:
+            d = {"name": data["name"], "description": data["description"], "id": data["id"]}
+            result_list.append(json.dumps(d, ensure_ascii=False))
+        return "\n".join(result_list)
+
+    async def list_datasets_raw(
+        self,
+        *,
+        api_key: str,
+        page: int = 1,
+        page_size: int = 1000,
+        orderby: str = "create_time",
+        desc: bool = True,
+        id: str | None = None,
+        name: str | None = None,
+    ) -> list[dict]:
+        params = {"page": page, "page_size": page_size, "orderby": orderby, "desc": desc}
+        if id:
+            params["id"] = id
+        if name:
+            params["name"] = name
+
+        payload = self._parse_json_response(await self._get("/datasets", params, api_key=api_key))
+        datasets = []
+        for data in payload.get("data", []):
+            datasets.append(
+                {
+                    "id": data.get("id", ""),
+                    "name": data.get("name", ""),
+                    "description": data.get("description", ""),
+                    "document_count": data.get("document_count"),
+                    "chunk_count": data.get("chunk_count"),
+                    "create_date": data.get("create_date", ""),
+                    "update_date": data.get("update_date", ""),
+                    "avatar": data.get("avatar", ""),
+                    "language": data.get("language", ""),
+                    "embedding_model": data.get("embedding_model", ""),
+                    "permission": data.get("permission", ""),
+                }
+            )
+        return datasets
+
+    async def resolve_dataset_ids(
+        self,
+        *,
+        api_key: str,
+        dataset_ids: list[str] | None = None,
+        dataset_names: list[str] | None = None,
+    ) -> list[str]:
+        resolved_ids = self._dedupe_preserve_order(dataset_ids)
+        requested_names = self._dedupe_preserve_order(dataset_names)
+        if requested_names:
+            datasets = await self.list_datasets_raw(api_key=api_key)
+            lower_name_to_ids = {}
+            for dataset in datasets:
+                dataset_name = (dataset.get("name") or "").strip()
+                dataset_id = dataset.get("id")
+                if not dataset_name or not dataset_id:
+                    continue
+                lower_name_to_ids.setdefault(dataset_name.lower(), []).append(dataset_id)
+
+            missing_names = []
+            for dataset_name in requested_names:
+                matched_ids = lower_name_to_ids.get(dataset_name.lower())
+                if not matched_ids:
+                    missing_names.append(dataset_name)
+                    continue
+                resolved_ids.extend(matched_ids)
+
+            if missing_names:
+                raise ValueError(f"Dataset(s) not found: {', '.join(missing_names)}")
+
+        if not resolved_ids:
+            datasets = await self.list_datasets_raw(api_key=api_key)
+            resolved_ids = [dataset["id"] for dataset in datasets if dataset.get("id")]
+
+        return self._dedupe_preserve_order(resolved_ids)
+
+    async def list_documents(
+        self,
+        *,
+        api_key: str,
+        dataset_ids: list[str] | None = None,
+        dataset_names: list[str] | None = None,
+        document_ids: list[str] | None = None,
+        document_names: list[str] | None = None,
+        force_refresh: bool = False,
+    ) -> list[dict]:
+        resolved_dataset_ids = await self.resolve_dataset_ids(api_key=api_key, dataset_ids=dataset_ids, dataset_names=dataset_names)
+        document_cache, dataset_cache = await self._get_document_metadata_cache(
+            resolved_dataset_ids,
+            api_key=api_key,
+            force_refresh=force_refresh,
+        )
+
+        requested_document_ids = set(self._dedupe_preserve_order(document_ids))
+        requested_document_names = {name.lower(): name for name in self._dedupe_preserve_order(document_names)}
+        documents = []
+        for document in document_cache.values():
+            if requested_document_ids and document.get("document_id") not in requested_document_ids:
+                continue
+            document_name = (document.get("name") or "").strip()
+            if requested_document_names and document_name.lower() not in requested_document_names:
+                continue
+
+            dataset_id = document.get("dataset_id")
+            dataset_meta = dataset_cache.get(dataset_id, {})
+            documents.append(
+                {
+                    **document,
+                    "dataset_name": dataset_meta.get("name", "Unknown"),
+                    "dataset_description": dataset_meta.get("description", ""),
+                }
+            )
+
+        if requested_document_names:
+            found_names = {(document.get("name") or "").strip().lower() for document in documents}
+            missing_names = [original_name for lowered_name, original_name in requested_document_names.items() if lowered_name not in found_names]
+            if missing_names:
+                raise ValueError(f"Document(s) not found: {', '.join(missing_names)}")
+
+        if requested_document_ids:
+            found_ids = {document.get("document_id") for document in documents}
+            missing_ids = [document_id for document_id in requested_document_ids if document_id not in found_ids]
+            if missing_ids:
+                raise ValueError(f"Document ID(s) not found: {', '.join(missing_ids)}")
+
+        documents.sort(key=lambda item: ((item.get("dataset_name") or "").lower(), (item.get("name") or "").lower(), item.get("document_id") or ""))
+        return documents
+
+    async def resolve_document_ids(
+        self,
+        *,
+        api_key: str,
+        dataset_ids: list[str],
+        document_ids: list[str] | None = None,
+        document_names: list[str] | None = None,
+        force_refresh: bool = False,
+    ) -> list[str]:
+        resolved_document_ids = self._dedupe_preserve_order(document_ids)
+        requested_document_names = self._dedupe_preserve_order(document_names)
+        if not requested_document_names:
+            return resolved_document_ids
+
+        documents = await self.list_documents(
+            api_key=api_key,
+            dataset_ids=dataset_ids,
+            document_ids=resolved_document_ids,
+            document_names=requested_document_names,
+            force_refresh=force_refresh,
+        )
+        resolved_document_ids.extend(document["document_id"] for document in documents if document.get("document_id"))
+        return self._dedupe_preserve_order(resolved_document_ids)
 
     async def retrieval(
         self,
@@ -175,22 +342,8 @@ class RAGFlowConnector:
     ):
         if document_ids is None:
             document_ids = []
-
-        # If no dataset_ids provided or empty list, get all available dataset IDs
         if not dataset_ids:
-            dataset_list_str = await self.list_datasets(api_key=api_key)
-            dataset_ids = []
-
-            # Parse the dataset list to extract IDs
-            if dataset_list_str:
-                for line in dataset_list_str.strip().split("\n"):
-                    if line.strip():
-                        try:
-                            dataset_info = json.loads(line.strip())
-                            dataset_ids.append(dataset_info["id"])
-                        except (json.JSONDecodeError, KeyError):
-                            # Skip malformed lines
-                            continue
+            dataset_ids = await self.resolve_dataset_ids(api_key=api_key)
 
         data_json = {
             "page": page,
@@ -205,13 +358,9 @@ class RAGFlowConnector:
             "document_ids": document_ids,
         }
         # Send a POST request to the backend service (using requests library as an example, actual implementation may vary)
-        res = await self._post("/retrieval", json=data_json, api_key=api_key)
-        if not res or res.status_code != 200:
-            raise Exception([types.TextContent(type="text", text="Cannot process this operation.")])
-
-        res = res.json()
-        if res.get("code") == 0:
-            data = res["data"]
+        payload = self._parse_json_response(await self._post("/retrieval", json=data_json, api_key=api_key))
+        if payload.get("code") == 0:
+            data = payload["data"]
             chunks = []
 
             # Cache document metadata and dataset information
@@ -242,7 +391,7 @@ class RAGFlowConnector:
 
             return [types.TextContent(type="text", text=json.dumps(response, ensure_ascii=False))]
 
-        raise Exception([types.TextContent(type="text", text=res.get("message"))])
+        raise Exception([types.TextContent(type="text", text=payload.get("message"))])
 
     async def _get_document_metadata_cache(self, dataset_ids, *, api_key: str, force_refresh=False):
         """Cache document metadata for all documents in the specified datasets"""
@@ -436,14 +585,86 @@ async def list_tools(*, connector: RAGFlowConnector, api_key: str) -> list[types
 
     return [
         types.Tool(
+            name="ragflow_list_datasets",
+            description="List the datasets currently available to the authenticated RAGFlow user, including dataset IDs, names, and descriptions. Use this when you need to discover valid datasets before retrieval.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "description": "Optional dataset name keyword filter.",
+                    },
+                    "page": {
+                        "type": "integer",
+                        "description": "Page number for pagination.",
+                        "default": 1,
+                        "minimum": 1,
+                    },
+                    "page_size": {
+                        "type": "integer",
+                        "description": "Number of datasets returned per page.",
+                        "default": 100,
+                        "minimum": 1,
+                        "maximum": 1000,
+                    },
+                    "orderby": {
+                        "type": "string",
+                        "description": "Dataset ordering field.",
+                        "default": "create_time",
+                    },
+                    "desc": {
+                        "type": "boolean",
+                        "description": "Whether to sort in descending order.",
+                        "default": True,
+                    },
+                },
+            },
+        ),
+        types.Tool(
+            name="ragflow_list_documents",
+            description="List documents in one or more RAGFlow datasets. You can target datasets by ID or by human-readable dataset_names, and optionally filter documents by document_ids or document_names.",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "dataset_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional dataset IDs to inspect. If omitted, all available datasets are used.",
+                    },
+                    "dataset_names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional dataset names to resolve into dataset IDs before listing documents.",
+                    },
+                    "document_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional document IDs to filter the result.",
+                    },
+                    "document_names": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional document names to filter the result.",
+                    },
+                    "force_refresh": {
+                        "type": "boolean",
+                        "description": "Set to true to bypass cached metadata and refetch dataset/document metadata.",
+                        "default": False,
+                    },
+                },
+            },
+        ),
+        types.Tool(
             name="ragflow_retrieval",
-            description="Retrieve relevant chunks from the RAGFlow retrieve interface based on the question. You can optionally specify dataset_ids to search only specific datasets, or omit dataset_ids entirely to search across ALL available datasets. You can also optionally specify document_ids to search within specific documents. When dataset_ids is not provided or is empty, the system will automatically search across all available datasets. Below is the list of all available datasets, including their descriptions and IDs:"
+            description="Retrieve relevant chunks from the RAGFlow retrieve interface based on the question. You can optionally specify dataset_ids or dataset_names to limit the search scope, and document_ids or document_names to search inside specific files. When neither dataset_ids nor dataset_names is provided, the server automatically searches across ALL available datasets. Below is the list of all available datasets, including their descriptions and IDs:"
             + dataset_description,
             inputSchema={
                 "type": "object",
                 "properties": {
                     "dataset_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional array of dataset IDs to search. If not provided or empty, all datasets will be searched."},
+                    "dataset_names": {"type": "array", "items": {"type": "string"}, "description": "Optional dataset names to search. Names are resolved case-insensitively before retrieval."},
                     "document_ids": {"type": "array", "items": {"type": "string"}, "description": "Optional array of document IDs to search within."},
+                    "document_names": {"type": "array", "items": {"type": "string"}, "description": "Optional document names to search within. Names are resolved case-insensitively within the selected datasets."},
                     "question": {"type": "string", "description": "The question or query to search for."},
                     "page": {
                         "type": "integer",
@@ -509,9 +730,42 @@ async def call_tool(
     connector: RAGFlowConnector,
     api_key: str,
 ) -> list[types.TextContent | types.ImageContent | types.EmbeddedResource]:
+    if name == "ragflow_list_datasets":
+        datasets = await connector.list_datasets_raw(
+            api_key=api_key,
+            page=arguments.get("page", 1),
+            page_size=arguments.get("page_size", 100),
+            orderby=arguments.get("orderby", "create_time"),
+            desc=arguments.get("desc", True),
+            name=arguments.get("name"),
+        )
+        return [types.TextContent(type="text", text=json.dumps({"datasets": datasets, "total": len(datasets)}, ensure_ascii=False))]
+
+    if name == "ragflow_list_documents":
+        documents = await connector.list_documents(
+            api_key=api_key,
+            dataset_ids=arguments.get("dataset_ids", []),
+            dataset_names=arguments.get("dataset_names", []),
+            document_ids=arguments.get("document_ids", []),
+            document_names=arguments.get("document_names", []),
+            force_refresh=arguments.get("force_refresh", False),
+        )
+        return [types.TextContent(type="text", text=json.dumps({"documents": documents, "total": len(documents)}, ensure_ascii=False))]
+
     if name == "ragflow_retrieval":
-        document_ids = arguments.get("document_ids", [])
-        dataset_ids = arguments.get("dataset_ids", [])
+        force_refresh = arguments.get("force_refresh", False)
+        dataset_ids = await connector.resolve_dataset_ids(
+            api_key=api_key,
+            dataset_ids=arguments.get("dataset_ids", []),
+            dataset_names=arguments.get("dataset_names", []),
+        )
+        document_ids = await connector.resolve_document_ids(
+            api_key=api_key,
+            dataset_ids=dataset_ids,
+            document_ids=arguments.get("document_ids", []),
+            document_names=arguments.get("document_names", []),
+            force_refresh=force_refresh,
+        )
         question = arguments.get("question", "")
         page = arguments.get("page", 1)
         page_size = arguments.get("page_size", 10)
@@ -520,23 +774,6 @@ async def call_tool(
         keyword = arguments.get("keyword", False)
         top_k = arguments.get("top_k", 1024)
         rerank_id = arguments.get("rerank_id")
-        force_refresh = arguments.get("force_refresh", False)
-
-        # If no dataset_ids provided or empty list, get all available dataset IDs
-        if not dataset_ids:
-            dataset_list_str = await connector.list_datasets(api_key=api_key)
-            dataset_ids = []
-
-            # Parse the dataset list to extract IDs
-            if dataset_list_str:
-                for line in dataset_list_str.strip().split("\n"):
-                    if line.strip():
-                        try:
-                            dataset_info = json.loads(line.strip())
-                            dataset_ids.append(dataset_info["id"])
-                        except (json.JSONDecodeError, KeyError):
-                            # Skip malformed lines
-                            continue
 
         return await connector.retrieval(
             api_key=api_key,
